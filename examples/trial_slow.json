@@ -1,0 +1,9 @@
+{
+  "channel": "A",
+  "library": "progressive",
+  "delay_ms": 800,
+  "timeout": 5,
+  "operations": [
+    {"operation": "convert", "raw_code": 10}
+  ]
+}

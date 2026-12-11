@@ -1,0 +1,11 @@
+{
+  "channel": "A",
+  "steps": [
+    {"action": "tare", "raw_code": 4},
+    {"action": "load", "library": "zero"},
+    {"action": "convert", "raw_code": 10},
+    {"action": "unload"},
+    {"action": "maps"},
+    {"action": "convert", "raw_code": 10}
+  ]
+}

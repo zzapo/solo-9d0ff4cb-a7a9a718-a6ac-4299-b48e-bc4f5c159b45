@@ -1,19 +1,29 @@
 /*
- * probe_worker —— 试跑执行器（Linux ELF，随服务交付）
+ * probe_worker —— 试跑/直载执行器（Linux ELF，随服务交付）
  *
- * 两种模式：
+ * 三种模式：
  *   混跑 mixed:  A、B 两套插件装进同一个进程，按 --lib 给定的顺序
  *                以 RTLD_GLOBAL 装入；符号经 dlsym(RTLD_DEFAULT, ...)
  *                解析，动态链接器把同名全局符号解析到最先装入的库，
  *                即两路实际都调用先装库的同名函数（符号介入）。
  *   隔离 isolated: 每个通道在自己的进程里只装入本路插件（RTLD_LOCAL），
  *                句柄内解析符号，各自保留独立零点。
+ *   直载 direct:  一个进程只装一个基座库（RTLD_GLOBAL），并支持在线
+ *                dlopen/dlclose 修正库（递进库/清零库）。修正库使用
+ *                probe_correct_* 独立符号名，不与基座符号介入；其内部
+ *                再经 dlsym(RTLD_DEFAULT) 实调基座函数，在基数上加补正。
  *
  * 进程通过 stdin/stdout 上的行协议与服务通信：
- *   请求行:  OP<TAB>channel<TAB>tare|convert<TAB>raw_code
- *   就绪行:  READY<TAB>json
- *   结果行:  RESULT<TAB>json
- *   错误行:  ERROR<TAB>json
+ *   mixed/isolated 请求行: OP<TAB>channel<TAB>tare|convert<TAB>raw_code
+ *   direct 请求行:
+ *     OP<TAB>通道<TAB>tare|convert<TAB>原码
+ *     LOAD<TAB>修正库路径<TAB>delay_ms
+ *     UNLOAD
+ *     MAPS
+ *     QUIT
+ *   就绪行: READY<TAB>json
+ *   结果行: RESULT<TAB>json
+ *   错误行: ERROR<TAB>json
  *
  * 每笔结果都用 dladdr() 从实际被调用的函数地址反查所属映射文件，
  * 再解析该 ELF 的 NT_GNU_BUILD_ID，因此即使读数为 0，
@@ -33,6 +43,11 @@
 
 typedef void (*tare_fn_t)(int32_t);
 typedef int32_t (*convert_fn_t)(int32_t);
+typedef int (*correct_abi_fn_t)(void);
+typedef int32_t (*correct_convert_fn_t)(int32_t, int32_t);
+typedef void (*correct_tare_fn_t)(int32_t);
+typedef int (*correct_unload_fn_t)(void);
+typedef void (*correct_delay_fn_t)(int32_t);
 
 struct channel_ctx {
     char name[16];                 /* "A" / "B" */
@@ -168,13 +183,282 @@ static void usage(const char *argv0) {
         "用法:\n"
         "  混跑:   %s mixed --lib A:/path/libprobe_a.so --lib B:/path/libprobe_b.so\n"
         "          (--lib 顺序即插件装载顺序)\n"
-        "  隔离:   %s isolated --channel A --lib /path/libprobe_a.so\n",
-        argv0, argv0);
+        "  隔离:   %s isolated --channel A --lib /path/libprobe_a.so\n"
+        "  直载:   %s direct --channel A --lib /path/libprobe_a.so\n",
+        argv0, argv0, argv0);
+}
+
+/* ---------------- 直载 direct 模式 ---------------- */
+
+struct direct_state {
+    char channel[16];
+    char base_path[1024];
+    void *base_handle;
+    tare_fn_t base_tare;
+    convert_fn_t base_convert;
+    char base_build_id[128];
+
+    char corr_path[1024];
+    void *corr_handle;
+    correct_convert_fn_t corr_convert;
+    correct_tare_fn_t corr_tare;
+    correct_unload_fn_t corr_unload;
+    char corr_build_id[128];
+    int loaded;
+};
+
+static int direct_run(const char *channel, const char *base_lib) {
+    struct direct_state st;
+    memset(&st, 0, sizeof(st));
+    snprintf(st.channel, sizeof(st.channel), "%s", channel);
+    snprintf(st.base_path, sizeof(st.base_path), "%s", base_lib);
+
+    /* 基座以 RTLD_GLOBAL 装入：修正库内部 dlsym(RTLD_DEFAULT) 才能实调基座符号 */
+    st.base_handle = dlopen(base_lib, RTLD_NOW | RTLD_GLOBAL);
+    if (!st.base_handle) { emit_error("dlopen", dlerror()); return 1; }
+    dlerror();
+    st.base_tare = (tare_fn_t)dlsym(st.base_handle, "probe_tare");
+    char *err = dlerror();
+    if (err || !st.base_tare) { emit_error("dlsym", err ? err : "probe_tare 未找到"); return 1; }
+    st.base_convert = (convert_fn_t)dlsym(st.base_handle, "probe_convert");
+    err = dlerror();
+    if (err || !st.base_convert) { emit_error("dlsym", err ? err : "probe_convert 未找到"); return 1; }
+    if (build_id_of_addr((void *)st.base_convert, st.base_build_id,
+                         sizeof(st.base_build_id)) != 0) {
+        emit_error("build_id", "无法从基座函数地址确定 Build ID");
+        return 1;
+    }
+
+    char **mapped = NULL;
+    size_t nmapped = 0;
+    mapped_files(&mapped, &nmapped);
+    char esc[1100];
+    json_escape(base_lib, esc, sizeof(esc));
+    printf("READY\t{\"pid\":%ld,\"mode\":\"direct\",\"channel\":\"%s\","
+           "\"base_library\":{\"channel\":\"%s\",\"path\":\"%s\",\"build_id\":\"%s\","
+           "\"mapped\":%s},\"loaded_libraries\":[{\"channel\":\"%s\",\"path\":\"%s\","
+           "\"build_id\":\"%s\",\"mapped\":%s}],\"correction_loaded\":false}\n",
+           (long)getpid(), channel, channel, esc, st.base_build_id,
+           file_is_mapped(base_lib, mapped, nmapped) ? "true" : "false",
+           channel, esc, st.base_build_id,
+           file_is_mapped(base_lib, mapped, nmapped) ? "true" : "false");
+    fflush(stdout);
+    for (size_t i = 0; i < nmapped; i++) free(mapped[i]);
+    free(mapped);
+
+    char line[2048];
+    while (fgets(line, sizeof(line), stdin)) {
+        char *saveptr = NULL;
+        char *verb = strtok_r(line, "\t\n", &saveptr);
+        if (!verb) continue;
+
+        if (strcmp(verb, "QUIT") == 0) {
+            break;
+        } else if (strcmp(verb, "MAPS") == 0) {
+            char **paths = NULL;
+            size_t npaths = 0;
+            mapped_files(&paths, &npaths);
+            char out[8192];
+            size_t pos = 0;
+            pos += (size_t)snprintf(out + pos, sizeof(out) - pos,
+                                    "RESULT\t{\"pid\":%ld,\"maps\":[", (long)getpid());
+            for (size_t i = 0; i < npaths; i++) {
+                char bid[128] = {0};
+                read_build_id(paths[i], bid, sizeof(bid));
+                char pesc[1100];
+                json_escape(paths[i], pesc, sizeof(pesc));
+                pos += (size_t)snprintf(out + pos, sizeof(out) - pos,
+                    "%s{\"path\":\"%s\",\"build_id\":\"%s\",\"mapped\":true}",
+                    i ? "," : "", pesc, bid);
+            }
+            pos += (size_t)snprintf(out + pos, sizeof(out) - pos, "],\"base_mapped\":%s",
+                                    file_is_mapped(st.base_path, paths, npaths)
+                                        ? "true" : "false");
+            pos += (size_t)snprintf(out + pos, sizeof(out) - pos, ",\"correction_mapped\":%s}\n",
+                                    (st.loaded &&
+                                     file_is_mapped(st.corr_path, paths, npaths))
+                                        ? "true" : "false");
+            fputs(out, stdout);
+            fflush(stdout);
+            for (size_t i = 0; i < npaths; i++) free(paths[i]);
+            free(paths);
+        } else if (strcmp(verb, "LOAD") == 0) {
+            char *path = strtok_r(NULL, "\t\n", &saveptr);
+            char *delay_s = strtok_r(NULL, "\t\n", &saveptr);
+            if (!path) { emit_error("protocol", "LOAD 需要修正库路径"); continue; }
+            if (st.loaded) { emit_error("load", "已挂修正库，请先 UNLOAD"); continue; }
+
+            void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+            if (!h) { emit_error("dlopen", dlerror()); continue; }
+            correct_abi_fn_t abi = (correct_abi_fn_t)dlsym(h, "probe_correct_abi_version");
+            correct_convert_fn_t cc =
+                (correct_convert_fn_t)dlsym(h, "probe_correct_convert");
+            correct_tare_fn_t ct = (correct_tare_fn_t)dlsym(h, "probe_correct_tare");
+            correct_unload_fn_t cu =
+                (correct_unload_fn_t)dlsym(h, "probe_correct_unload");
+            char *dlsym_err = dlerror();
+            if (!abi || !cc || !ct || !cu || dlsym_err) {
+                dlclose(h);
+                emit_error("dlsym", dlsym_err ? dlsym_err : "修正库 ABI 符号不完整");
+                continue;
+            }
+            if (abi() != 1) {
+                dlclose(h);
+                emit_error("abi", "修正库 ABI 版本不支持");
+                continue;
+            }
+            correct_delay_fn_t set_delay =
+                (correct_delay_fn_t)dlsym(h, "probe_correct_set_delay_ms");
+            long delay_ms = 0;
+            if (delay_s) {
+                char *endp = NULL;
+                delay_ms = strtol(delay_s, &endp, 10);
+                if (endp == delay_s || *endp != '\0' || delay_ms < 0) {
+                    dlclose(h);
+                    emit_error("protocol", "delay_ms 必须是非负整数");
+                    continue;
+                }
+            }
+            if (set_delay && delay_ms > 0) set_delay((int32_t)delay_ms);
+
+            st.corr_handle = h;
+            st.corr_convert = cc;
+            st.corr_tare = ct;
+            st.corr_unload = cu;
+            snprintf(st.corr_path, sizeof(st.corr_path), "%s", path);
+            st.loaded = 1;
+            if (build_id_of_addr((void *)cc, st.corr_build_id,
+                                 sizeof(st.corr_build_id)) != 0) {
+                emit_error("build_id", "无法从修正函数地址确定 Build ID");
+            }
+            char cesc[1100];
+            json_escape(path, cesc, sizeof(cesc));
+            printf("RESULT\t{\"pid\":%ld,\"event\":\"load\",\"path\":\"%s\","
+                   "\"build_id\":\"%s\"}\n", (long)getpid(), cesc, st.corr_build_id);
+            fflush(stdout);
+        } else if (strcmp(verb, "UNLOAD") == 0) {
+            if (!st.loaded) { emit_error("unload", "当前未挂修正库"); continue; }
+            int rc = st.corr_unload();
+            /* 清零库的析构会在此刻把基座零点归 0；服务层随后按需重新下发零点 */
+            int close_rc = dlclose(st.corr_handle);
+            char **paths = NULL;
+            size_t npaths = 0;
+            mapped_files(&paths, &npaths);
+            int still_mapped = file_is_mapped(st.corr_path, paths, npaths);
+            for (size_t i = 0; i < npaths; i++) free(paths[i]);
+            free(paths);
+            char cesc[1100];
+            json_escape(st.corr_path, cesc, sizeof(cesc));
+            printf("RESULT\t{\"pid\":%ld,\"event\":\"unload\",\"path\":\"%s\","
+                   "\"unload_rc\":%d,\"dlclose_rc\":%d,\"still_mapped\":%s}\n",
+                   (long)getpid(), cesc, rc, close_rc, still_mapped ? "true" : "false");
+            fflush(stdout);
+            st.loaded = 0;
+            st.corr_handle = NULL;
+            st.corr_convert = NULL;
+            st.corr_tare = NULL;
+            st.corr_unload = NULL;
+            st.corr_path[0] = '\0';
+            st.corr_build_id[0] = '\0';
+        } else if (strcmp(verb, "OP") == 0) {
+            char *chan = strtok_r(NULL, "\t\n", &saveptr);
+            char *kind = strtok_r(NULL, "\t\n", &saveptr);
+            char *raw_s = strtok_r(NULL, "\t\n", &saveptr);
+            if (!chan || !kind || !raw_s) {
+                emit_error("protocol", "请求行格式: OP<TAB>通道<TAB>tare|convert<TAB>原码");
+                continue;
+            }
+            if (strcmp(chan, st.channel) != 0) {
+                emit_error("protocol", "直载进程只服务于启动时指定的通道");
+                continue;
+            }
+            char *endp = NULL;
+            long raw = strtol(raw_s, &endp, 10);
+            if (endp == raw_s || *endp != '\0') {
+                emit_error("protocol", "原码必须是整数");
+                continue;
+            }
+            char bid[128];
+            char corr_json[260];
+            if (st.loaded)
+                snprintf(corr_json, sizeof(corr_json), "\"%s\"", st.corr_build_id);
+            else
+                snprintf(corr_json, sizeof(corr_json), "null");
+            if (strcmp(kind, "tare") == 0) {
+                st.base_tare((int32_t)raw);
+                if (st.loaded) st.corr_tare((int32_t)raw);
+                if (build_id_of_addr((void *)st.base_tare, bid, sizeof(bid)) != 0) {
+                    emit_error("build_id", "dladdr 反查失败"); continue;
+                }
+                printf("RESULT\t{\"pid\":%ld,\"channel\":\"%s\",\"operation\":\"tare\","
+                       "\"raw_code\":%ld,\"function_build_id\":\"%s\","
+                       "\"base_build_id\":\"%s\",\"correction_build_id\":%s}\n",
+                       (long)getpid(), chan, raw, bid, st.base_build_id, corr_json);
+            } else if (strcmp(kind, "convert") == 0) {
+                int32_t base_reading = st.base_convert((int32_t)raw);
+                int32_t reading;
+                const char *fn_bid;
+                if (st.loaded) {
+                    /* 修正库内部会再实调一次基座换算，在原基数上加补正 */
+                    reading = st.corr_convert((int32_t)raw, base_reading);
+                    if (build_id_of_addr((void *)st.corr_convert, bid, sizeof(bid)) != 0) {
+                        emit_error("build_id", "dladdr 反查失败"); continue;
+                    }
+                    fn_bid = st.corr_build_id;
+                } else {
+                    reading = base_reading;
+                    if (build_id_of_addr((void *)st.base_convert, bid, sizeof(bid)) != 0) {
+                        emit_error("build_id", "dladdr 反查失败"); continue;
+                    }
+                    fn_bid = st.base_build_id;
+                }
+                printf("RESULT\t{\"pid\":%ld,\"channel\":\"%s\",\"operation\":\"convert\","
+                       "\"raw_code\":%ld,\"base_reading\":%d,\"reading\":%d,"
+                       "\"function_build_id\":\"%s\",\"base_build_id\":\"%s\","
+                       "\"correction_build_id\":%s}\n",
+                       (long)getpid(), chan, raw, (int)base_reading, (int)reading,
+                       fn_bid, st.base_build_id, corr_json);
+            } else {
+                emit_error("protocol", "操作必须是 tare 或 convert");
+                continue;
+            }
+            fflush(stdout);
+        } else {
+            emit_error("protocol", "直载模式仅接受 OP/LOAD/UNLOAD/MAPS/QUIT");
+        }
+    }
+
+    if (st.loaded) {
+        st.corr_unload();
+        dlclose(st.corr_handle);
+    }
+    if (st.base_handle) dlclose(st.base_handle);
+    return 0;
 }
 
 int main(int argc, char **argv) {
     if (argc < 2) { usage(argv[0]); return 2; }
     const char *mode = argv[1];
+
+    if (strcmp(mode, "direct") == 0) {
+        char chan[16] = {0};
+        char lib[1024] = {0};
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "--channel") == 0 && i + 1 < argc) {
+                strncpy(chan, argv[++i], sizeof(chan) - 1);
+            } else if (strcmp(argv[i], "--lib") == 0 && i + 1 < argc) {
+                strncpy(lib, argv[++i], sizeof(lib) - 1);
+            } else {
+                usage(argv[0]);
+                return 2;
+            }
+        }
+        if (!chan[0] || !lib[0]) {
+            emit_error("args", "直载模式需要 --channel 与 --lib");
+            return 2;
+        }
+        return direct_run(chan, lib);
+    }
 
     char chan_names[2][16] = {{0}};
     char lib_paths[2][1024] = {{0}};
@@ -274,13 +558,13 @@ int main(int argc, char **argv) {
         const char *lp = lib_paths[i];
         char bid[128] = {0};
         read_build_id(lp, bid, sizeof(bid));
-        char esc[1100];
-        json_escape(lp, esc, sizeof(esc));
+        char pesc[1100];
+        json_escape(lp, pesc, sizeof(pesc));
         pos += (size_t)snprintf(ready + pos, sizeof(ready) - pos,
             "%s{\"channel\":\"%s\",\"path\":\"%s\",\"build_id\":\"%s\",\"mapped\":%s}",
             i ? "," : "",
             strcmp(mode, "mixed") == 0 ? chan_names[i] : isolated_chan,
-            esc, bid, file_is_mapped(lp, mapped, nmapped) ? "true" : "false");
+            pesc, bid, file_is_mapped(lp, mapped, nmapped) ? "true" : "false");
     }
     pos += (size_t)snprintf(ready + pos, sizeof(ready) - pos, "],\"resolved_symbols\":[");
     for (size_t c = 0; c < n_chan; c++) {
